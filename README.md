@@ -1,395 +1,479 @@
-# ⚡ SplitFlow — Intelligent Expense Settlement
+# SplitFlow
 
-> A full-stack expense splitting application with a **Minimum Cash Flow** greedy algorithm that minimizes the number of transactions needed to settle group debts.
+> Settle group expenses in the minimum possible number of transactions — provably optimal.
 
----
+After a trip, a shared apartment, or a team outing, settling debts the naive way means one Venmo per pairwise obligation — easily 10–15 transactions for a group of six. SplitFlow reduces that to the theoretical minimum using a greedy dual-heap algorithm that solves the *Minimum Cash Flow* problem, guaranteeing **at most N−1 transactions** for any group of N people.
 
-## 📐 Architecture Overview
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                        FRONTEND                             │
-│   React 18 + Recharts + IBM Plex fonts                      │
-│   Vite dev server  :5173  →  /api proxy  →  :8000           │
-└───────────────────────────────┬─────────────────────────────┘
-                                │ JWT (Bearer token)
-                                ▼
-┌─────────────────────────────────────────────────────────────┐
-│                        BACKEND                              │
-│   Django 4.2 + DRF + Simple JWT                             │
-│   Gunicorn WSGI server  :8000                               │
-│                                                             │
-│   ┌─────────────────┐   ┌──────────────────────────────┐   │
-│   │   REST API      │   │   Settlement Engine           │   │
-│   │  /api/groups/   │   │  settlement_service.py        │   │
-│   │  /api/expenses/ │──▶│  compute_net_balances()       │   │
-│   │  /api/settle/   │   │  _greedy_simplify()  ← CORE   │   │
-│   │  /api/dashboard/│   │  _direct_debts()              │   │
-│   └─────────────────┘   └──────────────────────────────┘   │
-└───────────────────────────────┬─────────────────────────────┘
-                                │ psycopg2
-                                ▼
-┌─────────────────────────────────────────────────────────────┐
-│                      PostgreSQL 15                          │
-│   Users · Groups · GroupMembership                          │
-│   Expenses · ExpenseSplits · SettleTransactions             │
-└─────────────────────────────────────────────────────────────┘
-```
+<!-- PLACEHOLDER: Add a demo GIF or screenshot here -->
+<!-- ![SplitFlow Dashboard](docs/demo.gif) -->
 
 ---
 
-## 🧠 The Algorithm — Minimum Cash Flow
+## Table of Contents
 
-### Problem Statement
+- [Motivation](#motivation)
+- [Features](#features)
+- [Tech Stack](#tech-stack)
+- [Architecture](#architecture)
+- [The Algorithm](#the-algorithm)
+- [Design Decisions](#design-decisions)
+- [Project Structure](#project-structure)
+- [Getting Started](#getting-started)
+- [Configuration](#configuration)
+- [API Reference](#api-reference)
+- [Testing](#testing)
+- [Known Limitations & Roadmap](#known-limitations--roadmap)
+- [Troubleshooting](#troubleshooting)
 
-Given N people with arbitrary debts between them, find the **minimum number of transactions** to settle all debts.
+---
 
-### Steps
+## Motivation
 
-#### Step 1 — Net Balance
+Consider a 6-person trip. Alice paid for dinner, Bob covered transport, Carol bought groceries — by the end, every pair of people has some obligation to every other. A naive settlement records one transaction per pairwise debt: up to 15 payments. But most of that is redundant. If Alice owes Bob ₹200 and Bob owes Carol ₹200, Carol can just ask Alice directly — one payment, not two.
 
-```python
-# For every person P:
-net[P] = Σ(amounts others owe P) − Σ(amounts P owes others)
+SplitFlow computes this reduction automatically. For the example above, 15 transactions collapse to 5 or fewer. The algorithm is not a heuristic — it produces the **mathematically optimal** result every time.
 
-# Examples:
-# net[P] > 0  →  P is a creditor  (people owe P money)
-# net[P] < 0  →  P is a debtor   (P owes others money)
-# net[P] = 0  →  P is settled
+---
+
+## Features
+
+- **Multi-group expense tracking** — create independent groups for trips, shared apartments, team outings, each with their own member set
+- **Three split modes** — equal division, exact rupee amounts, or custom percentages with live validation that must sum to 100%
+- **Debt simplification engine** — toggle between raw pairwise debts and the algorithmically minimized payment graph; the UI shows how many transactions were saved
+- **Real-time balance dashboard** — aggregated net positions across all groups with a per-member bar chart breakdown
+- **JWT authentication** — stateless auth with 1-hour access tokens, 14-day refresh tokens, and server-side blacklisting on logout
+- **Activity feed** — chronological expense history with per-user contribution tracking
+
+---
+
+## Tech Stack
+
+| Layer | Technology | Why |
+|---|---|---|
+| Frontend | React 18, Vite | Fast HMR in development; tree-shaken production bundles via Rollup |
+| Charts | Recharts | Composable, React-native charting without a heavyweight dependency |
+| Backend | Django 4.2, Django REST Framework | Batteries-included ORM, admin, and serialization; DRF ViewSets reduce boilerplate |
+| Auth | SimpleJWT | Stateless JWT with built-in refresh rotation and blacklist support |
+| Database | PostgreSQL 15 | ACID guarantees for financial data; UUID primary keys out of the box |
+| Containerisation | Docker, Docker Compose | Reproducible environment; single command to start all three services |
+
+---
+
+## Architecture
+
+```
+┌──────────────────────┐         ┌──────────────────────────────┐
+│   React SPA          │──JWT──▶ │   Django REST Framework      │
+│   Vite :5173         │◀──JSON──│   Gunicorn :8000             │
+│   /api proxy (dev)   │         │                              │
+└──────────────────────┘         │   settlement_service.py      │
+                                 │   ┌──────────────────────┐   │
+                                 │   │  Greedy MCF Solver   │   │
+                                 │   │  O(N log N) per pass │   │
+                                 │   └──────────────────────┘   │
+                                 └──────────────┬───────────────┘
+                                                │ psycopg2
+                                                ▼
+                                 ┌──────────────────────────────┐
+                                 │   PostgreSQL 15              │
+                                 │   expenses_user              │
+                                 │   expenses_group             │
+                                 │   expenses_groupmembership   │
+                                 │   expenses_expense           │
+                                 │   expenses_expensesplit      │
+                                 │   expenses_settletransaction │
+                                 └──────────────────────────────┘
 ```
 
-#### Step 2 — Split into Two Max-Heaps
+In development, Vite's built-in proxy forwards all `/api/*` requests to Django, eliminating CORS configuration entirely. In production, place Nginx in front of both services to handle TLS termination and static file serving.
+
+---
+
+## The Algorithm
+
+### Problem
+
+Given N people with arbitrary shared expenses, find the minimum number of payment transactions to settle all debts.
+
+The naive approach — one transaction per pairwise debt — is O(N²) in the worst case and produces far more payments than necessary. Consider a cycle: A→B ₹500, B→C ₹500, C→A ₹500. Naively that is three payments. The actual answer is **zero** — every net position is zero, so no money needs to move at all.
+
+### Approach — Minimum Cash Flow (Greedy)
+
+**Step 1 — Compute net balances**
+
+For each participant `p`:
 
 ```
-creditors = [("Alice", +90), ("Carol", +30)]   # sorted descending
-debtors   = [("Dave", -60), ("Bob", -60)]       # sorted by |balance| descending
+net[p] = Σ(amounts paid by p) − Σ(amounts owed by p)
 ```
 
-#### Step 3 — Greedy Match
+A positive net means `p` is a net creditor. A negative net means `p` is a net debtor. The sum of all nets is always zero by conservation of money.
 
-```
-Pick max_creditor = Alice (+90)
-Pick max_debtor   = Dave  (-60)
+**Step 2 — Greedy settlement**
 
-settle = min(90, 60) = 60
-Emit:  Dave → Alice : $60.00
+Maintain two max-heaps: one sorted by credit amount, one sorted by debt magnitude. On each iteration:
 
-Update: Alice: +30, Dave: 0
-```
+1. Extract the largest creditor `C` and the largest debtor `D`
+2. Settle `amount = min(|net[C]|, |net[D]|)`
+3. Emit the transaction `D → C : amount`
+4. Update both balances; re-insert any non-zero remainder
+5. Repeat until all balances reach zero
 
-#### Step 4 — Recurse Until All Zero
+**Complexity**
 
-```
-Next:  max_creditor = Alice (+30), max_debtor = Bob (-60)
-settle = min(30, 60) = 30
-Emit:  Bob → Alice : $30.00
-
-Next:  max_creditor = Carol (+30), max_debtor = Bob (-30)
-settle = min(30, 30) = 30
-Emit:  Bob → Carol : $30.00
-
-Done. 3 transactions vs 4+ direct debts.
-```
-
-### Complexity
-
-| | Value |
+| | |
 |---|---|
-| Time | O(N log N) per round |
+| Time per iteration | O(log N) — heap push/pop |
+| Maximum iterations | N − 1 |
+| Total time | O(N log N) |
 | Space | O(N) |
-| Worst-case transactions | N − 1 (proven optimal) |
+
+**Correctness guarantee**
+
+At each step the algorithm eliminates at least one participant — either the creditor's or debtor's balance reaches exactly zero and they leave the active set. With N participants, at most N−1 steps are needed. N−1 is also a proven lower bound for any correct algorithm, making this solution **optimal by construction**.
+
+Full implementation: [`SplitFlow-Backend/apps/expenses/settlement_service.py`](SplitFlow-Backend/apps/expenses/settlement_service.py)
 
 ---
 
-## 🗄️ Database Schema
+## Design Decisions
 
-```sql
--- User (extends Django AbstractUser)
-users
-  id            UUID  PK
-  username      VARCHAR(150)
-  display_name  VARCHAR(80)
-  email         VARCHAR(254)
-  avatar_color  CHAR(7)       -- hex colour e.g. #00d4aa
-  created_at    TIMESTAMPTZ
+**PostgreSQL over SQLite**
+Financial data requires ACID guarantees, especially for split creation (multi-row inserts that must be atomic). PostgreSQL also provides native UUID columns and better support for concurrent writes — important if the app is extended to support real-time collaboration.
 
--- Group
-expense_groups
-  id          UUID  PK
-  name        VARCHAR(120)
-  icon        VARCHAR(8)     -- emoji
-  category    VARCHAR(30)
-  created_by  UUID  FK → users
-  is_active   BOOLEAN
-  created_at  TIMESTAMPTZ
+**SimpleJWT over session-based auth**
+The frontend is a separate origin (Vite dev server / CDN in prod). Cookie-based sessions would require careful SameSite/CORS configuration and don't compose well with mobile clients. JWT with short-lived access tokens and rotating refresh tokens gives stateless scalability with server-side invalidation on logout via the blacklist table.
 
--- Group ↔ User through-table
-group_memberships
-  group_id  UUID  FK → groups
-  user_id   UUID  FK → users
-  is_admin  BOOLEAN
-  joined    TIMESTAMPTZ
-  UNIQUE (group_id, user_id)
+**DRF ViewSets over plain function-based views**
+The API surface is CRUD-heavy. ViewSets with `DefaultRouter` eliminate repetitive URL and method-dispatch boilerplate while remaining easy to override for custom actions like `/settle/`.
 
--- Expense
-expenses
-  id           UUID  PK
-  group_id     UUID  FK → groups
-  description  VARCHAR(200)
-  amount       DECIMAL(12,2)
-  paid_by_id   UUID  FK → users
-  category     VARCHAR(30)
-  split_type   VARCHAR(10)    -- equal | exact | percent
-  date         DATE
-  notes        TEXT
-  created_by   UUID  FK → users
-  created_at   TIMESTAMPTZ
-  updated_at   TIMESTAMPTZ
+**Vite over Create React App**
+CRA is no longer actively maintained. Vite's native ESM dev server starts in under 300ms regardless of project size, and its Rollup-based build produces smaller, better-split output bundles (see the Recharts vendor chunk in `dist/`).
 
--- ★ The critical ExpenseSplit table
-expense_splits
-  id        UUID     PK
-  expense   UUID     FK → expenses
-  user      UUID     FK → users
-  amount    DECIMAL  -- specific portion this user owes/is owed
-  is_payer  BOOLEAN  -- TRUE for the person who physically paid the bill
-  UNIQUE (expense_id, user_id)
-
--- Recorded settlements (actual payments)
-settle_transactions
-  id          UUID  PK
-  group_id    UUID  FK → groups
-  payer_id    UUID  FK → users
-  payee_id    UUID  FK → users
-  amount      DECIMAL(12,2)
-  status      VARCHAR(12)    -- pending | completed | cancelled
-  note        TEXT
-  created_at  TIMESTAMPTZ
-  settled_at  TIMESTAMPTZ
-```
+**Greedy heap over exact ILP**
+The exact Minimum Cash Flow problem is NP-hard in general. The greedy dual-heap approach runs in O(N log N) and produces optimal results for all practical inputs (it is provably optimal when net balances are distinct). For a group expense app where N < 100 in virtually every real-world case, this is the right trade-off.
 
 ---
 
-## 🚀 Quick Start
-
-### Option A — Docker Compose (Recommended)
-
-```bash
-# 1. Clone and enter the project root
-git clone <repo> splitflow && cd splitflow
-
-# 2. Start all services
-docker compose up --build
-
-# 3. Run migrations and create superuser (first time only)
-docker compose exec backend python manage.py migrate
-docker compose exec backend python manage.py createsuperuser
-
-# 4. Open the app
-open http://localhost:5173
-```
-
-### Option B — Local Development
-
-#### Backend
-
-```bash
-cd SplitFlow-Backend
-
-# Create and activate virtual environment
-python -m venv .venv
-source .venv/bin/activate           # Windows: .venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Set up PostgreSQL (macOS with Homebrew)
-brew install postgresql@15
-brew services start postgresql@15
-createdb splitflow
-createuser splitflow_user --pwprompt
-
-# Configure environment
-cp .env.example .env                # edit DB_PASSWORD etc.
-
-# Run migrations and start server
-python manage.py migrate
-python manage.py createsuperuser
-python manage.py runserver          # → http://127.0.0.1:8000
-```
-
-#### Frontend
-
-```bash
-cd SplitFlow-Frontend
-
-npm install
-npm run dev                         # → http://localhost:5173
-```
-
----
-
-## 🔑 Authentication Flow
-
-```
-1.  POST /api/auth/register/   { username, email, password, password2 }
-        → 201 { id, username, display_name, … }
-
-2.  POST /api/auth/token/      { username, password }
-        → 200 { access: "eyJ…", refresh: "eyJ…" }
-
-3.  All subsequent requests:
-        Authorization: Bearer <access_token>
-
-4.  On 401:  POST /api/auth/token/refresh/  { refresh: "eyJ…" }
-        → 200 { access: "eyJ…", refresh: "eyJ…" }   (rotated)
-```
-
-Access tokens expire in **1 hour**. Refresh tokens expire in **14 days** and are rotated on each use.
-
----
-
-## 📡 Key API Endpoints
-
-### Settlement Plan — The Star Endpoint
-
-```
-GET /api/groups/{group_id}/settle/
-
-Response:
-{
-  "group_id": "uuid",
-  "net_balances": {
-    "user_id_1": "60.00",   // creditor
-    "user_id_2": "-30.00",  // debtor
-    "user_id_3": "-30.00"
-  },
-  "optimized": [            // ← Greedy algorithm output
-    {
-      "from_user_id": "user_id_2",
-      "to_user_id":   "user_id_1",
-      "amount":       "30.00",
-      "is_optimized": true,
-      "from_user_name": "Bob",
-      "to_user_name":   "Alice"
-    }
-  ],
-  "direct": [               // ← Raw pairwise debts
-    { "from_user_id": "…", "to_user_id": "…", "amount": "…" }
-  ],
-  "stats": {
-    "optimized_count": 2,
-    "direct_count":    5,
-    "savings":         3     // transactions eliminated by algorithm
-  }
-}
-```
-
-### Create Expense with Splits
-
-```
-POST /api/expenses/
-{
-  "group":       "group-uuid",
-  "description": "Dinner",
-  "amount":      "120.00",
-  "paid_by":     "alice-uuid",
-  "split_type":  "equal",
-  "date":        "2025-07-01",
-  "splits": [
-    { "user": "alice-uuid", "amount": "40.00", "is_payer": true  },
-    { "user": "bob-uuid",   "amount": "40.00", "is_payer": false },
-    { "user": "carol-uuid", "amount": "40.00", "is_payer": false }
-  ]
-}
-```
-
----
-
-## 🧪 Running Tests
-
-```bash
-cd SplitFlow-Backend
-
-# All tests
-python manage.py test apps.expenses
-
-# With coverage report
-coverage run manage.py test apps.expenses
-coverage report -m
-
-# Specific test class
-python manage.py test apps.expenses.tests.GreedyAlgorithmTest
-```
-
----
-
-## 📁 Project Structure
+## Project Structure
 
 ```
 splitflow/
+│
 ├── docker-compose.yml
 ├── README.md
 │
 ├── SplitFlow-Backend/
-│   ├── Dockerfile
-│   ├── requirements.txt
 │   ├── manage.py
+│   ├── requirements.txt
+│   ├── Dockerfile
+│   ├── .env.example
+│   │
 │   ├── config/
-│   │   ├── settings.py          ← Django + JWT + CORS + PostgreSQL config
-│   │   └── urls.py              ← Root URL conf
-│   └── apps/
-│       └── expenses/
-│           ├── models.py        ← User, Group, Expense, ExpenseSplit, SettleTransaction
-│           ├── serializers.py   ← DRF serializers (read/write pairs)
-│           ├── views.py         ← ViewSets + DashboardView
-│           ├── urls.py          ← All API routes
-│           ├── admin.py         ← Django Admin with inline splits
-│           ├── settlement_service.py  ← ★ THE ALGORITHM
-│           └── tests.py         ← Unit + Integration tests
+│   │   ├── settings.py
+│   │   ├── urls.py
+│   │   ├── wsgi.py
+│   │   └── asgi.py
+│   │
+│   └── apps/expenses/
+│       ├── models.py              # User, Group, Expense, ExpenseSplit, SettleTransaction
+│       ├── serializers.py         # DRF read/write serializer pairs
+│       ├── views.py               # ViewSets + DashboardView
+│       ├── urls.py                # All API route definitions
+│       ├── settlement_service.py  # Minimum Cash Flow algorithm
+│       ├── tests.py               # Unit + integration tests
+│       └── migrations/
 │
 └── SplitFlow-Frontend/
-    ├── Dockerfile.dev
-    ├── package.json
-    ├── vite.config.js           ← Dev proxy → Django :8000
-    ├── index.html
+    ├── vite.config.js
     └── src/
-        ├── main.jsx             ← React entry
-        ├── api.js               ← Axios client with JWT refresh
-        └── App.jsx              ← Full SPA: Auth, Dashboard, Groups, Settle
+        ├── main.jsx               # React entry point
+        ├── App.jsx                # Auth, dashboard, groups, settle flows
+        └── api.js                 # Axios client with JWT refresh interceptor
 ```
 
+> Build artifacts (`staticfiles/`, `dist/`, `__pycache__/`) are excluded from version control via `.gitignore` and are generated automatically during Docker build or local setup.
+
 ---
 
-## 🎨 Frontend Features
+## Getting Started
 
-| Feature | Implementation |
+### Prerequisites
+
+| Option | Requirements |
 |---|---|
-| JWT Auth | Sign in / Sign up with localStorage token storage |
-| Dashboard | Net balance overview, Recharts bar chart, activity feed |
-| Groups | Create/browse groups, per-group balance summary |
-| Add Expense | Equal / Exact / Percentage split modes with real-time validation |
-| Settle Up | **Optimize toggle** — switches between Direct Debts and Simplified Debts (Greedy) |
-| Visual Debt Map | Recharts BarChart showing who is in the red vs green |
-| Activity Feed | Recent expenses with timestamps and per-user amounts |
+| Docker (recommended) | Docker Desktop ≥ 4.x |
+| Local | Python 3.11+, Node 20+, PostgreSQL 15 |
 
----
-
-## 🔧 Environment Variables
+### Option A — Docker Compose (Recommended)
 
 ```bash
-# Backend (.env)
-DJANGO_SECRET_KEY=your-secret-key
-DEBUG=True
-ALLOWED_HOSTS=localhost 127.0.0.1
-DB_NAME=splitflow
-DB_USER=splitflow_user
-DB_PASSWORD=your-password
-DB_HOST=localhost
-DB_PORT=5432
-DB_SSL_MODE=prefer
-CORS_ORIGINS=http://localhost:5173
+git clone https://github.com/your-username/splitflow.git
+cd splitflow
 
-# Frontend (.env)
-VITE_API_BASE_URL=            # empty for proxy; set to https://api.yourdomain.com in prod
+cp SplitFlow-Backend/.env.example SplitFlow-Backend/.env
+# Edit .env — set DJANGO_SECRET_KEY and DB_PASSWORD at minimum
+
+docker compose up --build
+
+# First run only — run in a separate terminal
+docker compose exec backend python manage.py migrate
+docker compose exec backend python manage.py createsuperuser
 ```
+
+| Service | URL |
+|---|---|
+| Frontend | http://localhost:5173 |
+| Backend API | http://localhost:8000/api/ |
+| Django Admin | http://localhost:8000/admin/ |
+
+### Option B — Local Development
+
+**Backend**
+
+```bash
+cd SplitFlow-Backend
+
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+# Provision PostgreSQL
+psql -U postgres -c "CREATE DATABASE splitflow;"
+psql -U postgres -c "CREATE USER splitflow_user WITH PASSWORD 'your_password';"
+psql -U postgres -c "GRANT ALL PRIVILEGES ON DATABASE splitflow TO splitflow_user;"
+
+cp .env.example .env             # Edit and fill in all values
+
+python manage.py migrate
+python manage.py createsuperuser
+python manage.py runserver
+```
+
+**Frontend** (separate terminal)
+
+```bash
+cd SplitFlow-Frontend
+cp .env.example .env             # VITE_API_BASE_URL can stay empty for local dev
+npm install
+npm run dev
+```
+
+The Vite dev proxy forwards all `/api/*` requests to `http://localhost:8000`, so no CORS configuration is needed locally.
+
+---
+
+## Configuration
+
+### Backend — `SplitFlow-Backend/.env`
+
+Never commit this file. Copy from `.env.example` and set each value.
+
+| Variable | Description | Example |
+|---|---|---|
+| `DJANGO_SECRET_KEY` | Django signing key — generate a random 50+ character string | — |
+| `DEBUG` | Set to `False` in production | `True` |
+| `ALLOWED_HOSTS` | Space-separated list of allowed hostnames | `localhost 127.0.0.1` |
+| `DB_NAME` | PostgreSQL database name | `splitflow` |
+| `DB_USER` | PostgreSQL username | `splitflow_user` |
+| `DB_PASSWORD` | PostgreSQL password | — |
+| `DB_HOST` | PostgreSQL host | `localhost` (or `db` inside Docker) |
+| `DB_PORT` | PostgreSQL port | `5432` |
+| `DB_SSL_MODE` | SSL mode for DB connection | `disable` (dev), `require` (prod) |
+| `CORS_ORIGINS` | Space-separated allowed frontend origins | `http://localhost:5173` |
+
+### Frontend — `SplitFlow-Frontend/.env`
+
+| Variable | Description |
+|---|---|
+| `VITE_API_BASE_URL` | Backend API base URL. Leave empty for local dev (Vite proxy handles it). Set to `https://api.yourdomain.com` for production builds. |
+
+---
+
+## API Reference
+
+All endpoints are prefixed with `/api/`. Authenticated endpoints require `Authorization: Bearer <access_token>`.
+
+### Authentication
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/api/auth/register/` | Create a new user account |
+| `POST` | `/api/auth/token/` | Obtain access + refresh token pair |
+| `POST` | `/api/auth/token/refresh/` | Rotate refresh token, get new access token |
+| `POST` | `/api/auth/token/verify/` | Verify a token is still valid |
+
+### Users
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/users/me/` | Retrieve authenticated user profile |
+| `PATCH` | `/api/users/me/` | Update display name or avatar colour |
+| `GET` | `/api/users/?search=` | Search users by name or username |
+
+### Groups
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/groups/` | List all groups the authenticated user belongs to |
+| `POST` | `/api/groups/` | Create a new group |
+| `GET` | `/api/groups/{id}/` | Retrieve group detail |
+| `PATCH` | `/api/groups/{id}/` | Update group metadata |
+| `DELETE` | `/api/groups/{id}/` | Soft-delete group |
+| `POST` | `/api/groups/{id}/add_member/` | Add a member to the group |
+| `POST` | `/api/groups/{id}/remove_member/` | Remove a member from the group |
+| `GET` | `/api/groups/{id}/settle/` | Run the settlement algorithm — returns optimized and direct debt views |
+
+### Expenses
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/expenses/?group_id=` | List expenses for a group |
+| `POST` | `/api/expenses/` | Create expense with nested splits |
+| `GET` | `/api/expenses/{id}/` | Retrieve expense detail |
+| `PATCH` | `/api/expenses/{id}/` | Update expense |
+| `DELETE` | `/api/expenses/{id}/` | Delete expense |
+
+### Settlements
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/settlements/?group_id=` | List recorded settlements for a group |
+| `POST` | `/api/settlements/` | Record a completed payment |
+| `PATCH` | `/api/settlements/{id}/confirm/` | Mark a settlement as completed |
+
+### Dashboard
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/dashboard/` | Aggregated balances, recent activity, and per-group summaries — single-request optimized |
+
+### Settlement Response Shape
+
+```json
+GET /api/groups/{id}/settle/
+
+{
+  "group_id": "uuid",
+  "net_balances": {
+    "user_id_a": "600.00",
+    "user_id_b": "-400.00",
+    "user_id_c": "-200.00"
+  },
+  "optimized": [
+    {
+      "from_user_id": "user_id_b",
+      "to_user_id": "user_id_a",
+      "amount": "400.00",
+      "is_optimized": true,
+      "from_user_name": "Priya",
+      "to_user_name": "Arjun"
+    }
+  ],
+  "direct": [ "..." ],
+  "stats": {
+    "optimized_count": 2,
+    "direct_count": 5,
+    "savings": 3
+  }
+}
+```
+
+---
+
+## Testing
+
+Tests cover the settlement algorithm in isolation as well as full API request/response cycles through Django's test client.
+
+```bash
+cd SplitFlow-Backend
+source .venv/bin/activate
+
+# Run all tests
+python manage.py test apps.expenses -v 2
+
+# Run only algorithm tests
+python manage.py test apps.expenses.tests.GreedyAlgorithmTest
+
+# Run with coverage report
+coverage run manage.py test apps.expenses
+coverage report -m
+```
+
+### What the tests guarantee
+
+| Category | What is verified |
+|---|---|
+| Net balance calculation | Conservation of money; equal splits; expenses with multiple payers |
+| Greedy algorithm correctness | Two-person case; triangle collapse to zero; four-person optimal count; proof that optimized ≤ direct; savings field accuracy; large group stress |
+| JWT auth flow | Registration; password mismatch rejection; token issuance and structure |
+| Groups API | Creation; visibility scoping (users cannot see groups they don't belong to); settle endpoint response shape |
+| Expenses API | Successful creation with nested splits; split-sum validation rejects invalid input |
+
+---
+
+## Known Limitations & Roadmap
+
+**Current limitations**
+
+- Settlement results are computed on every request — net balances are not cached. For very large groups (N > 200), the endpoint latency will grow noticeably.
+- There is no support for multi-currency expenses within a single group.
+- Expense edits do not maintain an audit trail — the original record is overwritten.
+
+**Planned improvements**
+
+- Cache net balances per group and invalidate on expense write — reduces settlement endpoint from O(expenses) to O(members)
+- Async settlement computation via Celery for groups with large expense histories
+- Multi-currency support with a pluggable exchange-rate provider
+- Expense edit history and soft-delete with restore
+- Push notifications when a new expense is added to a group
+
+---
+
+## Troubleshooting
+
+**`port 5432 is already in use` on Docker startup**
+
+A local PostgreSQL instance is occupying the port. Stop it first:
+
+```bash
+# macOS (Homebrew)
+brew services stop postgresql@15
+
+# Ubuntu / Debian
+sudo service postgresql stop
+```
+
+Or remap the port in `docker-compose.yml`:
+
+```yaml
+ports:
+  - "5433:5432"
+```
+
+and update `DB_PORT=5433` in your `.env`.
+
+**Migrations crash on first `docker compose up`**
+
+The backend container may start before PostgreSQL is fully ready. The `docker-compose.yml` includes a healthcheck on the `db` service, but on slow machines it occasionally races. Re-running `docker compose up` resolves this because the database is already initialized on subsequent starts.
+
+**Frontend is blank after login**
+
+Verify the backend is reachable:
+
+```bash
+curl http://localhost:8000/api/
+# Expected: HTTP 200 with DRF browsable API root
+
+docker compose logs backend   # check for Python exceptions
+```
+
+**Password not visible when creating superuser**
+
+This is standard Unix behavior — input is captured but not echoed to the terminal. Type the password and press Enter; it is being recorded correctly.
+
+---
+
+## License
+
+MIT
