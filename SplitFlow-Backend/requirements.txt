@@ -1,0 +1,27 @@
+# ═══════════════════════════════════════════
+# SplitFlow Backend — Python Dependencies
+# ═══════════════════════════════════════════
+
+# Core Django
+Django>=4.2,<5.0
+djangorestframework>=3.15,<4.0
+djangorestframework-simplejwt>=5.3,<6.0
+
+# Database
+psycopg2-binary>=2.9.9         # PostgreSQL adapter
+
+# CORS
+django-cors-headers>=4.3,<5.0
+
+# Filtering
+django-filter>=23.5,<25.0
+
+# Environment variables
+python-dotenv>=1.0,<2.0
+
+# Production server
+gunicorn>=21.2,<23.0
+
+# Dev / testing
+factory-boy>=3.3,<4.0          # Test fixture factories
+coverage>=7.4,<8.0             # Test coverage reports

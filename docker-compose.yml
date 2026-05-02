@@ -1,0 +1,82 @@
+# docker-compose.yml — SplitFlow Full-Stack Development
+# ─────────────────────────────────────────────────────────────────
+# Services:
+#   db        — PostgreSQL 15
+#   backend   — Django 4.2 + DRF (port 8000)
+#   frontend  — Vite React dev server (port 5173)
+#
+# Usage:
+#   docker compose up --build
+#   docker compose exec backend python manage.py migrate
+#   docker compose exec backend python manage.py createsuperuser
+# ─────────────────────────────────────────────────────────────────
+
+version: "3.9"
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       splitflow
+      POSTGRES_USER:     splitflow_user
+      POSTGRES_PASSWORD: splitflow_pass
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:     ["CMD-SHELL", "pg_isready -U splitflow_user -d splitflow"]
+      interval: 5s
+      timeout:  5s
+      retries:  10
+    ports:
+      - "5432:5432"
+
+  # ── Django Backend ───────────────────────────────────────────────
+  backend:
+    build:
+      context:    ./SplitFlow-Backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             python manage.py collectstatic --noinput &&
+             gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 2 --reload"
+    volumes:
+      - ./SplitFlow-Backend:/app
+    ports:
+      - "8000:8000"
+    environment:
+      DEBUG:           "True"
+      DJANGO_SECRET_KEY: "dev-secret-key-change-in-prod"
+      DB_NAME:         splitflow
+      DB_USER:         splitflow_user
+      DB_PASSWORD:     splitflow_pass
+      DB_HOST:         db
+      DB_PORT:         "5432"
+      DB_SSL_MODE:     disable
+      ALLOWED_HOSTS:   "localhost 127.0.0.1 backend"
+      CORS_ORIGINS:    "http://localhost:5173 http://127.0.0.1:5173"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # ── React Frontend ───────────────────────────────────────────────
+  frontend:
+    build:
+      context:    ./SplitFlow-Frontend
+      dockerfile: Dockerfile.dev
+    restart: unless-stopped
+    volumes:
+      - ./SplitFlow-Frontend:/app
+      - /app/node_modules          # anonymous volume to preserve node_modules
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_BASE_URL: ""        # empty → proxy via vite.config.js
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
